@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.0
 WC requires at least: 4.0
 WC tested up to: 11.1
-Stable tag: 4.1.16
+Stable tag: 4.1.17
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 Service link: https://paymob.com
@@ -183,8 +183,8 @@ Remember to save your changes for them to reflect on the checkout.
 
 
 == Changelog ==
-2026-11-02 - version 4.1.16
-- update php version 
+2026-12-03 - version 4.1.17
+- handle pixel to compatible with all servers  
 
   
 

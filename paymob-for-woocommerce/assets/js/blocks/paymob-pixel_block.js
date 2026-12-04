@@ -203,29 +203,42 @@ if (typeof window.wc !== 'undefined' && typeof window.wp !== 'undefined' && type
     document.addEventListener('DOMContentLoaded', function () {
         const checkoutContainer = document.querySelector('.wc-block-checkout');
 
-        if (checkoutContainer) {
-            const observer = new MutationObserver(async() => {
-                const placeOrderButton = document.querySelector('.wc-block-components-checkout-place-order-button');
+        if (checkoutContainer && !window.paymobPixelBlocksPlaceOrderBound) {
+            // Capture runs before Woo Blocks creates its own order.
+            window.paymobPixelBlocksPlaceOrderBound = true;
+            document.addEventListener('click', function (event) {
+                const placeOrderButton = event.target && event.target.closest
+                    ? event.target.closest('.wc-block-components-checkout-place-order-button')
+                    : null;
+                if (!placeOrderButton || !checkoutContainer.contains(placeOrderButton)) {
+                    return;
+                }
 
-                if (placeOrderButton) {
-                    placeOrderButton.addEventListener('click', function (e) {
-                        const selectedGateway = document.querySelector(
-                            'input[name="radio-control-wc-payment-method-options"]:checked'
-                        );
-                        const selectedMethodId = selectedGateway ? selectedGateway.value : '';
+                const selectedGateway = document.querySelector(
+                    'input[name="radio-control-wc-payment-method-options"]:checked'
+                );
+                const selectedMethodId = selectedGateway ? selectedGateway.value : '';
 
-                        // Only intercept Place Order for Paymob Pixel; other gateways (e.g. bank
-                        // installments) must use the native WooCommerce Blocks checkout flow.
-                        if (selectedMethodId !== 'paymob-pixel') {
-                            return;
-                        }
+                // Only intercept Place Order for Paymob Pixel; other gateways (e.g. bank
+                // installments) must use the native WooCommerce Blocks checkout flow.
+                if (selectedMethodId !== 'paymob-pixel') {
+                    return;
+                }
 
-                        if (isCheckoutFormValid() !== true) {
-                            return;
-                        }
+                event.preventDefault();
+                event.stopPropagation();
+                event.stopImmediatePropagation();
 
-                        e.preventDefault();
-                        console.log('Paymob Pixel selected.');
+                if (isCheckoutFormValid() !== true) {
+                    window.paymobPixelPlacingOrder = false;
+                    return;
+                }
+
+                if (window.paymobPixelPlacingOrder) {
+                    return;
+                }
+                window.paymobPixelPlacingOrder = true;
+                console.log('Paymob Pixel selected.');
 
                         // Dim Place Order while Pixel payment is processing.
                         window.paymobPaymentProcessing = true;
@@ -261,11 +274,7 @@ if (typeof window.wc !== 'undefined' && typeof window.wp !== 'undefined' && type
                         } else {
                             triggerPay();
                         }
-                    });
-                    observer.disconnect();
-                }
-            });
-            observer.observe(checkoutContainer, { childList: true, subtree: true });
+            }, true);
         }
         // hide place order in loading page unless bank installments are pre-selected
         setTimeout(function checkButton() {
@@ -473,60 +482,35 @@ function initializePaymobElement(key, cs) {
                 if (jQuery('.wc-block-checkout').length) {
                     if(isCheckoutFormValid() === true){
                         console.log('Block checkout - Create order manually for '+ paymentmethod);
-                        handleOrderCreation();
+                        await handleOrderCreation();
                         console.log('Order Created  successfully.');
-                        // jQuery('.wc-block-checkout').submit();
                         return true ;
                     }else{
+                        window.paymobPixelPlacingOrder = false;
                         displayWooCommerceError("Please fill the Required Information to complete your payment.");
                         return false;
                     }
                 } else {
-                    // Trigger form submission
                     console.log('Classic Checkout - Create order manually for '+ paymentmethod);
-                    // const wooform = jQuery('form.checkout');
-                    // jQuery(wooform).append('<input type="hidden" id="pxl_submit" name="pxl_submit" value="pxl_submit">');
-                  // First, check if Terms & Conditions checkbox is checked
-                    if (jQuery('#terms').length) {
-                        // Check if it's an input of type checkbox
-                        if (jQuery('#terms').is('input[type="checkbox"]')) {
-       
-                            if (!jQuery('#terms').is(':checked')) {
-                                displayWooCommerceError("Please read and accept the terms and conditions to proceed with your order.");
-                                return false;
-                            }
-                        }
-                    }
-
-                    // Then, validate the form
-                    if (validateClassicFrom() === false) {
-                        return await new Promise((resolve) => {
-                            console.log('Classic Checkout - Triggering order submission');
-                            
-                            // Trigger the WooCommerce place order button
-                            jQuery('form.checkout button[name="woocommerce_checkout_place_order"]').trigger('click');
-
-                            // Wait 5 seconds for WooCommerce to create the order
-                            setTimeout(() => {
-                                console.log('Classic Checkout - Resolve after delay');
-                                resolve(true);
-                            }, 5000);
-                        });
-                    } else {
-                        displayWooCommerceError("Please fill the Required Information to complete your payment");
+                    if (jQuery('#terms').length && jQuery('#terms').is('input[type="checkbox"]') && !jQuery('#terms').is(':checked')) {
+                        window.paymobPixelPlacingOrder = false;
+                        displayWooCommerceError("Please read and accept the terms and conditions to proceed with your order.");
                         return false;
                     }
-
-
+                    if (validateClassicFrom() === false) {
+                        await handleOrderCreation();
+                        return true;
+                    }
+                    window.paymobPixelPlacingOrder = false;
+                    displayWooCommerceError("Please fill the Required Information to complete your payment");
+                    return false;
                 }
             }
             else
             {
                 try {
                     if (jQuery('.wc-block-checkout').length) {
-                        // For block-based checkout
                         console.log('Block-based checkout detected for '+ paymentmethod);
-                        // Ensure discounted intention amount is on Paymob before confirmation / pay.
                         await new Promise(function (resolve) {
                             jQuery.ajax({
                                 url: pxl_object.ajax_url,
@@ -544,45 +528,26 @@ function initializePaymobElement(key, cs) {
                                 },
                             });
                         });
-                        // Create Woo order with discounted total so order page matches confirmation.
-                        if (typeof handleOrderCreation === 'function') {
-                            handleOrderCreation();
-                        }
-                        await new Promise(res => setTimeout(() => res(''), 3000));
+                        await handleOrderCreation();
                         return true;
                     } else {
-                        // Trigger form submission
                         console.log('Classic checkout detected for '+ paymentmethod);
-
-                        const form = jQuery('form.checkout');
-                        // Add a custom event listener to capture errors
-                        return await new Promise((resolve) => {
-                            form.on('checkout_error', function (e, errorMessages) {
-                                console.log('Checkout Error:', errorMessages);
-                                // Stop form submission
-                                form.unblock({ message: null});
-
-                                resolve(false);
-                                hideLoadingIndicator();
-                                return false;
-                            });
-                            // If the checkout completes successfully
-                            form.on('checkout_place_order_success', function () {
-                                console.log('Checkout successful.');
-                                //showLoadingIndicator("Please wait while we direct you to Bank's OTP Page .");
-                                form.unblock({ message: null});
-
-                                resolve(true);
-                                // window.dispatchEvent(new Event('updateIntentionData'));
-                                // console.log('updateIntentionData');
- 
-                                // Trigger the form submission
-                                form.submit();
-                            });
-                        }, 5000);
+                        if (jQuery('#terms').length && jQuery('#terms').is('input[type="checkbox"]') && !jQuery('#terms').is(':checked')) {
+                            window.paymobPixelPlacingOrder = false;
+                            displayWooCommerceError("Please read and accept the terms and conditions to proceed with your order.");
+                            return false;
+                        }
+                        if (validateClassicFrom() !== false) {
+                            window.paymobPixelPlacingOrder = false;
+                            displayWooCommerceError("Please fill the Required Information to complete your payment");
+                            return false;
+                        }
+                        await handleOrderCreation();
+                        return true;
                     }
                    
                 } catch (error) {
+                    window.paymobPixelPlacingOrder = false;
                     hideLoadingIndicator();
                     console.log('An unexpected error occurred:', error);
                     return false;
@@ -1598,6 +1563,7 @@ function ajaxCall(billingData, totalAmount, forcereload = false, options = {}) {
  * Avoid force_new spam — that caused "Already being processed" + many Pixel reloads.
  */
 function resetPaymobPixelAfterPaymentFailure() {
+    window.paymobPixelPlacingOrder = false;
     if (window.paymobPixelFailureAlreadyReset) {
         return;
     }
@@ -1984,40 +1950,34 @@ function stopPaymobOtpOverlayGuard() {
 
 /////////////////////////////////////////////////Ajax To Place Order/////
 function handleOrderCreation() {
-        if (window.paymobCreateOrderInFlight) {
-            console.log('create_order already in flight — skip duplicate');
-            return;
+        if (window.paymobCreateOrderPromise) {
+            console.log('create_order already in flight — reuse request');
+            return window.paymobCreateOrderPromise;
         }
-        window.paymobCreateOrderInFlight = true;
 
-        const { select } = wp.data;
-        const cartStore = select('wc/store/cart');
-        const billingData = cartStore.getCustomerData().billingAddress;
-        jQuery.ajax({
-            url: pxl_object.ajax_url,
-            type: 'POST',
-            data: {
-                action: 'create_order',
+        window.paymobCreateOrderPromise = new Promise(function (resolve) {
+            jQuery.ajax({
+                url: pxl_object.ajax_url,
+                type: 'POST',
+                data: {
+                    action: 'create_order',
                     security: pxl_object.update_checkout_nonce,
                 },
-            success: function (response) {
-               
-                if (response.success) {
-                   console.log('done');
-                    
-                } else {
-                    console.log('failed');
-                   
+                success: function (response) {
+                    if (response.success) {
+                        console.log('done');
+                    } else {
+                        console.log('failed');
+                    }
+                },
+                complete: function () {
+                    window.paymobCreateOrderPromise = null;
+                    resolve();
                 }
-
-            },
-            complete: function () {
-                window.paymobCreateOrderInFlight = false;
-            }
-            
+            });
         });
-        
-    
+
+        return window.paymobCreateOrderPromise;
 }
 
 jQuery(document).ready(function ($) {

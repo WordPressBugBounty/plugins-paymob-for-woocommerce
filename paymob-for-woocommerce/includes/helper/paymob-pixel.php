@@ -53,6 +53,57 @@ function update_pixel_data()
 add_action('wp_ajax_create_order', 'create_order');
 add_action('wp_ajax_nopriv_create_order', 'create_order');
 
+/**
+ * One Pixel payment must not create two Woo orders.
+ * The lock is released when this request's database connection closes.
+ *
+ * @param string $pixel_identifier Session merchant intention id.
+ * @return void
+ */
+function paymob_pixel_lock( $pixel_identifier ) {
+	global $wpdb;
+	$pixel_identifier = (string) $pixel_identifier;
+	if ( '' === $pixel_identifier ) {
+		return;
+	}
+	$name = 'pm_px_' . md5( $pixel_identifier );
+	$wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 20)', $name ) );
+	register_shutdown_function(
+		static function () use ( $name ) {
+			global $wpdb;
+			$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $name ) );
+		}
+	);
+}
+
+/**
+ * Pending Woo order already linked to this Pixel payment, if one exists.
+ *
+ * @param string $pixel_identifier Session merchant intention id.
+ * @return WC_Order|null
+ */
+function paymob_pixel_find_open_order( $pixel_identifier ) {
+	$pixel_identifier = (string) $pixel_identifier;
+	if ( '' === $pixel_identifier ) {
+		return null;
+	}
+	global $wpdb;
+	$existing_order_id = (int) $wpdb->get_var(
+		$wpdb->prepare(
+			"SELECT merchant_order_id FROM {$wpdb->prefix}paymob_pixel_intentions WHERE pixel_identifier = %s AND merchant_order_id IS NOT NULL AND merchant_order_id > 0 ORDER BY id DESC LIMIT 1",
+			$pixel_identifier
+		)
+	);
+	if ( $existing_order_id <= 0 ) {
+		return null;
+	}
+	$maybe = wc_get_order( $existing_order_id );
+	if ( $maybe && in_array( $maybe->get_status(), array( 'pending', 'pending-payment', 'failed', 'on-hold', 'checkout-draft' ), true ) ) {
+		return $maybe;
+	}
+	return null;
+}
+
 function create_order() {
     // Check for nonce for security
     check_ajax_referer('update_checkout', 'security');
@@ -69,24 +120,11 @@ Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log',' 
 
         // Reuse the pending Pixel order for this intention when present — avoids duplicate
         // Woo orders / Paymob "same merchant id" errors on double Place Order.
-        $order              = null;
-        $pixel_identifier   = WC()->session ? WC()->session->get( 'pixel_identifier' ) : '';
-        $existing_order_id  = 0;
-        if ( $pixel_identifier ) {
-            global $wpdb;
-            $existing_order_id = (int) $wpdb->get_var(
-                $wpdb->prepare(
-                    "SELECT merchant_order_id FROM {$wpdb->prefix}paymob_pixel_intentions WHERE pixel_identifier = %s ORDER BY id DESC LIMIT 1",
-                    $pixel_identifier
-                )
-            );
-            if ( $existing_order_id > 0 ) {
-                $maybe = wc_get_order( $existing_order_id );
-                if ( $maybe && in_array( $maybe->get_status(), array( 'pending', 'pending-payment', 'failed', 'on-hold' ), true ) ) {
-                    $order = $maybe;
-                    Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log', ' --------- create_order reusing order #' . $existing_order_id );
-                }
-            }
+        $pixel_identifier = WC()->session ? (string) WC()->session->get( 'pixel_identifier' ) : '';
+        paymob_pixel_lock( $pixel_identifier );
+        $order = paymob_pixel_find_open_order( $pixel_identifier );
+        if ( $order ) {
+            Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log', ' --------- create_order reusing order #' . $order->get_id() );
         }
 
         if ( ! $order ) {

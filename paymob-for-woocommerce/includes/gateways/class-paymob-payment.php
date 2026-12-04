@@ -258,6 +258,33 @@ class Paymob_Payment extends WC_Payment_Gateway {
 		// }elseif($pxl_submit=='pxl_submit'){
 		// 	echo 123; die;
 		}else{
+			$pixel_identifier = WC()->session ? (string) WC()->session->get( 'pixel_identifier' ) : '';
+			if ( function_exists( 'paymob_pixel_lock' ) ) {
+				paymob_pixel_lock( $pixel_identifier );
+			}
+			$existing = function_exists( 'paymob_pixel_find_open_order' ) ? paymob_pixel_find_open_order( $pixel_identifier ) : null;
+			// Woo checkout already created this order. Keep the Pixel order and cancel this copy.
+			if ( $existing && (int) $existing->get_id() !== (int) $orderId ) {
+				$suppress_cancel_email = static function () {
+					return false;
+				};
+				add_filter( 'woocommerce_email_enabled_cancelled_order', $suppress_cancel_email, 99 );
+				add_filter( 'woocommerce_email_enabled_customer_cancelled_order', $suppress_cancel_email, 99 );
+				$order->update_status(
+					'cancelled',
+					sprintf(
+						/* translators: %d: Woo order that keeps the Pixel payment */
+						__( 'Duplicate Paymob Pixel checkout. Payment is applied to order #%d.', 'paymob-for-woocommerce' ),
+						$existing->get_id()
+					)
+				);
+				remove_filter( 'woocommerce_email_enabled_cancelled_order', $suppress_cancel_email, 99 );
+				remove_filter( 'woocommerce_email_enabled_customer_cancelled_order', $suppress_cancel_email, 99 );
+				return array(
+					'result'   => 'success',
+					'redirect' => '#',
+				);
+			}
 			$status = Paymob_Pixel_Update_Intention::update_intention($orderId,$order);
 			if (!$status['success']) {
 				if ( class_exists( 'Paymob_Error_Logs' ) ) {

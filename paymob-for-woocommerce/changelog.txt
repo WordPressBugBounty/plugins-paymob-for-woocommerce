@@ -3,6 +3,9 @@
 This file will contains only old changelogs. For newer versions, you can check readme.txt file.
 
 == Changelog ==
+2026-11-02 - version 4.1.16
+- update php version 
+
 2026-10-05 - version 4.1.15
 - bank installment on pixel
 

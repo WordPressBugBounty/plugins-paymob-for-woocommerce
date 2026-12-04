@@ -6,6 +6,50 @@ if ( ! defined( 'ABSPATH' ) ) {
 <div id="paymob-elements"></div>
 <script>
     window.hasEmptyFields = false;
+
+    if (!window.paymobPixelClassicPlaceOrderBound) {
+        window.paymobPixelClassicPlaceOrderBound = true;
+        document.addEventListener('click', function (event) {
+            var button = event.target && event.target.closest ? event.target.closest('#place_order') : null;
+            if (!button) {
+                return;
+            }
+            if (jQuery('input[name="payment_method"]:checked').val() !== 'paymob-pixel') {
+                return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+            if (window.paymobPixelPlacingOrder) {
+                return;
+            }
+            window.paymobPixelPlacingOrder = true;
+            var triggerPay = function () {
+                if (typeof hideLoadingIndicator === 'function') {
+                    hideLoadingIndicator();
+                }
+                if (typeof startPaymobOtpOverlayGuard === 'function') {
+                    startPaymobOtpOverlayGuard();
+                }
+                window.dispatchEvent(new Event('payFromOutside'));
+                window.dispatchEvent(new Event('updateIntentionData'));
+            };
+            if ((window.paymobTotalsSignature || window.paymobDiscountApplied) && typeof pxl_object !== 'undefined') {
+                jQuery.ajax({
+                    url: pxl_object.ajax_url,
+                    type: 'POST',
+                    dataType: 'json',
+                    data: {
+                        action: 'paymob_sync_pixel_intention',
+                        security: pxl_object.update_checkout_nonce,
+                    },
+                    complete: triggerPay,
+                });
+            } else {
+                triggerPay();
+            }
+        }, true);
+    }
   
 
     window.addEventListener('load', function () {           
@@ -112,6 +156,11 @@ if ( ! defined( 'ABSPATH' ) ) {
         });
     }
     jQuery('#place_order').on('click', function (event) {
+        if (jQuery('input[name="payment_method"]:checked').val() === 'paymob-pixel') {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return false;
+        }
         if(jQuery('button[type="submit"][name="woocommerce_checkout_place_order"]').length =1){
             jQuery('button[type="submit"][name="woocommerce_checkout_place_order"]').submit();
         }
