@@ -54,54 +54,135 @@ add_action('wp_ajax_create_order', 'create_order');
 add_action('wp_ajax_nopriv_create_order', 'create_order');
 
 /**
- * One Pixel payment must not create two Woo orders.
- * The lock is released when this request's database connection closes.
+ * Read one checkout address posted by Pixel.
+ * Guest classic checkout keeps these values in the form, not in the customer session.
  *
- * @param string $pixel_identifier Session merchant intention id.
- * @return void
+ * @param string $key POST key: billing or shipping.
+ * @return array<string,string>
  */
-function paymob_pixel_lock( $pixel_identifier ) {
-	global $wpdb;
-	$pixel_identifier = (string) $pixel_identifier;
-	if ( '' === $pixel_identifier ) {
-		return;
+function paymob_pixel_posted_address( $key ) {
+	$raw = isset( $_POST[ $key ] ) ? map_deep( wp_unslash( $_POST[ $key ] ), 'sanitize_text_field' ) : array();
+	if ( ! is_array( $raw ) ) {
+		return array();
 	}
-	$name = 'pm_px_' . md5( $pixel_identifier );
-	$wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 20)', $name ) );
-	register_shutdown_function(
-		static function () use ( $name ) {
-			global $wpdb;
-			$wpdb->query( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $name ) );
+	$address = array();
+	foreach ( array( 'first_name', 'last_name', 'company', 'address_1', 'address_2', 'city', 'state', 'postcode', 'country', 'phone' ) as $field ) {
+		$address[ $field ] = isset( $raw[ $field ] ) ? sanitize_text_field( $raw[ $field ] ) : '';
+	}
+	$address['email'] = isset( $raw['email'] ) ? sanitize_email( $raw['email'] ) : '';
+	return $address;
+}
+
+/**
+ * Billing and shipping for a Pixel order.
+ * Posted checkout fields win. The customer session is only a fallback.
+ *
+ * @return array{billing:array<string,string>,shipping:array<string,string>}
+ */
+function paymob_pixel_checkout_addresses() {
+	$posted_billing  = paymob_pixel_posted_address( 'billing' );
+	$posted_shipping = paymob_pixel_posted_address( 'shipping' );
+	$customer        = ( function_exists( 'WC' ) && WC()->customer ) ? WC()->customer : null;
+
+	$billing = array(
+		'first_name' => $posted_billing['first_name'] ? $posted_billing['first_name'] : ( $customer ? $customer->get_billing_first_name() : '' ),
+		'last_name'  => $posted_billing['last_name'] ? $posted_billing['last_name'] : ( $customer ? $customer->get_billing_last_name() : '' ),
+		'company'    => $posted_billing['company'] ? $posted_billing['company'] : ( $customer ? $customer->get_billing_company() : '' ),
+		'address_1'  => $posted_billing['address_1'] ? $posted_billing['address_1'] : ( $customer ? $customer->get_billing_address_1() : '' ),
+		'address_2'  => $posted_billing['address_2'] ? $posted_billing['address_2'] : ( $customer ? $customer->get_billing_address_2() : '' ),
+		'city'       => $posted_billing['city'] ? $posted_billing['city'] : ( $customer ? $customer->get_billing_city() : '' ),
+		'state'      => $posted_billing['state'] ? $posted_billing['state'] : ( $customer ? $customer->get_billing_state() : '' ),
+		'postcode'   => $posted_billing['postcode'] ? $posted_billing['postcode'] : ( $customer ? $customer->get_billing_postcode() : '' ),
+		'country'    => $posted_billing['country'] ? $posted_billing['country'] : ( $customer ? $customer->get_billing_country() : '' ),
+		'phone'      => $posted_billing['phone'] ? $posted_billing['phone'] : ( $customer ? $customer->get_billing_phone() : '' ),
+		'email'      => $posted_billing['email'] ? $posted_billing['email'] : ( $customer ? $customer->get_billing_email() : '' ),
+	);
+
+	$shipping = array(
+		'first_name' => $posted_shipping['first_name'] ? $posted_shipping['first_name'] : ( $customer ? $customer->get_shipping_first_name() : '' ),
+		'last_name'  => $posted_shipping['last_name'] ? $posted_shipping['last_name'] : ( $customer ? $customer->get_shipping_last_name() : '' ),
+		'company'    => $posted_shipping['company'] ? $posted_shipping['company'] : ( $customer ? $customer->get_shipping_company() : '' ),
+		'address_1'  => $posted_shipping['address_1'] ? $posted_shipping['address_1'] : ( $customer ? $customer->get_shipping_address_1() : '' ),
+		'address_2'  => $posted_shipping['address_2'] ? $posted_shipping['address_2'] : ( $customer ? $customer->get_shipping_address_2() : '' ),
+		'city'       => $posted_shipping['city'] ? $posted_shipping['city'] : ( $customer ? $customer->get_shipping_city() : '' ),
+		'state'      => $posted_shipping['state'] ? $posted_shipping['state'] : ( $customer ? $customer->get_shipping_state() : '' ),
+		'postcode'   => $posted_shipping['postcode'] ? $posted_shipping['postcode'] : ( $customer ? $customer->get_shipping_postcode() : '' ),
+		'country'    => $posted_shipping['country'] ? $posted_shipping['country'] : ( $customer ? $customer->get_shipping_country() : '' ),
+	);
+
+	if ( '' === $shipping['first_name'] && '' === $shipping['address_1'] ) {
+		foreach ( array( 'first_name', 'last_name', 'company', 'address_1', 'address_2', 'city', 'state', 'postcode', 'country' ) as $field ) {
+			if ( '' === $shipping[ $field ] ) {
+				$shipping[ $field ] = $billing[ $field ];
+			}
 		}
+	}
+
+	return array(
+		'billing'  => $billing,
+		'shipping' => $shipping,
 	);
 }
 
 /**
- * Pending Woo order already linked to this Pixel payment, if one exists.
+ * Copy checkout billing into the customer session so later Pixel calls see the same person.
  *
- * @param string $pixel_identifier Session merchant intention id.
- * @return WC_Order|null
+ * @param array<string,string> $billing Billing address.
+ * @return void
  */
-function paymob_pixel_find_open_order( $pixel_identifier ) {
-	$pixel_identifier = (string) $pixel_identifier;
-	if ( '' === $pixel_identifier ) {
-		return null;
+function paymob_pixel_sync_customer_billing( $billing ) {
+	if ( ! function_exists( 'WC' ) || ! WC()->customer ) {
+		return;
 	}
-	global $wpdb;
-	$existing_order_id = (int) $wpdb->get_var(
-		$wpdb->prepare(
-			"SELECT merchant_order_id FROM {$wpdb->prefix}paymob_pixel_intentions WHERE pixel_identifier = %s AND merchant_order_id IS NOT NULL AND merchant_order_id > 0 ORDER BY id DESC LIMIT 1",
-			$pixel_identifier
-		)
+	$customer = WC()->customer;
+	$setters  = array(
+		'first_name' => 'set_billing_first_name',
+		'last_name'  => 'set_billing_last_name',
+		'company'    => 'set_billing_company',
+		'address_1'  => 'set_billing_address_1',
+		'address_2'  => 'set_billing_address_2',
+		'city'       => 'set_billing_city',
+		'state'      => 'set_billing_state',
+		'postcode'   => 'set_billing_postcode',
+		'country'    => 'set_billing_country',
+		'phone'      => 'set_billing_phone',
+		'email'      => 'set_billing_email',
 	);
-	if ( $existing_order_id <= 0 ) {
-		return null;
+	foreach ( $setters as $field => $setter ) {
+		if ( '' !== $billing[ $field ] && method_exists( $customer, $setter ) ) {
+			$customer->$setter( $billing[ $field ] );
+		}
 	}
-	$maybe = wc_get_order( $existing_order_id );
-	if ( $maybe && in_array( $maybe->get_status(), array( 'pending', 'pending-payment', 'failed', 'on-hold', 'checkout-draft' ), true ) ) {
-		return $maybe;
+	$customer->save();
+}
+
+/**
+ * Store WooCommerce order attribution posted with the checkout form.
+ * wc_create_order() never runs the normal checkout hook, so the origin stays Unknown.
+ *
+ * @param WC_Order $order Order being created.
+ * @return void
+ */
+function paymob_pixel_apply_order_attribution( $order ) {
+	$raw = isset( $_POST['attribution'] ) ? map_deep( wp_unslash( $_POST['attribution'] ), 'sanitize_text_field' ) : array();
+	if ( ! is_array( $raw ) || ! $order instanceof WC_Order ) {
+		return;
 	}
-	return null;
+	$params = array();
+	foreach ( $raw as $key => $value ) {
+		$key = sanitize_key( $key );
+		if ( 0 === strpos( $key, 'wc_order_attribution_' ) ) {
+			$key = substr( $key, strlen( 'wc_order_attribution_' ) );
+		}
+		if ( '' === $key ) {
+			continue;
+		}
+		$params[ $key ] = $value;
+	}
+	if ( empty( $params['source_type'] ) ) {
+		return;
+	}
+	do_action( 'woocommerce_order_save_attribution_data', $order, $params );
 }
 
 function create_order() {
@@ -118,17 +199,43 @@ Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log',' 
         }
 Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log',' ---------after 1st if' );
 
+        $addresses = paymob_pixel_checkout_addresses();
+        $billing_email = isset( $addresses['billing']['email'] ) ? $addresses['billing']['email'] : '';
+        if ( ! is_email( $billing_email ) || 'customer@example.com' === strtolower( $billing_email ) ) {
+            Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log', ' --------- create_order missing checkout email' );
+            wp_send_json_error( array( 'message' => __( 'A valid billing email is required.', 'paymob-for-woocommerce' ) ) );
+            return;
+        }
+        paymob_pixel_sync_customer_billing( $addresses['billing'] );
+
         // Reuse the pending Pixel order for this intention when present — avoids duplicate
         // Woo orders / Paymob "same merchant id" errors on double Place Order.
-        $pixel_identifier = WC()->session ? (string) WC()->session->get( 'pixel_identifier' ) : '';
-        paymob_pixel_lock( $pixel_identifier );
-        $order = paymob_pixel_find_open_order( $pixel_identifier );
-        if ( $order ) {
-            Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log', ' --------- create_order reusing order #' . $order->get_id() );
+        $order              = null;
+        $pixel_identifier   = WC()->session ? WC()->session->get( 'pixel_identifier' ) : '';
+        $existing_order_id  = 0;
+        if ( $pixel_identifier ) {
+            global $wpdb;
+            $existing_order_id = (int) $wpdb->get_var(
+                $wpdb->prepare(
+                    "SELECT merchant_order_id FROM {$wpdb->prefix}paymob_pixel_intentions WHERE pixel_identifier = %s ORDER BY id DESC LIMIT 1",
+                    $pixel_identifier
+                )
+            );
+            if ( $existing_order_id > 0 ) {
+                $maybe = wc_get_order( $existing_order_id );
+                if ( $maybe && in_array( $maybe->get_status(), array( 'pending', 'pending-payment', 'failed', 'on-hold' ), true ) ) {
+                    $order = $maybe;
+                    Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log', ' --------- create_order reusing order #' . $existing_order_id );
+                }
+            }
         }
 
         if ( ! $order ) {
             $order = wc_create_order();
+            $order->set_created_via( 'checkout' );
+            if ( is_user_logged_in() ) {
+                $order->set_customer_id( get_current_user_id() );
+            }
         } else {
             // Refresh line items from current cart.
             foreach ( $order->get_items() as $item_id => $item ) {
@@ -216,32 +323,9 @@ Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log',' 
             return;
         }
 Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log',' --------- after wc customer' );
-        // Add billing and shipping details
-        $order->set_address([
-            'first_name' => WC()->customer->get_billing_first_name(),
-            'last_name'  => WC()->customer->get_billing_last_name(),
-            'company'    => WC()->customer->get_billing_company(),
-            'address_1'  => WC()->customer->get_billing_address_1(),
-            'address_2'  => WC()->customer->get_billing_address_2(),
-            'city'       => WC()->customer->get_billing_city(),
-            'state'      => WC()->customer->get_billing_state(),
-            'postcode'   => WC()->customer->get_billing_postcode(),
-            'country'    => WC()->customer->get_billing_country(),
-            'phone'      => WC()->customer->get_billing_phone(),
-            'email'      => WC()->customer->get_billing_email(),
-        ], 'billing');
-
-        $order->set_address([
-            'first_name' => WC()->customer->get_shipping_first_name(),
-            'last_name'  => WC()->customer->get_shipping_last_name(),
-            'company'    => WC()->customer->get_shipping_company(),
-            'address_1'  => WC()->customer->get_shipping_address_1(),
-            'address_2'  => WC()->customer->get_shipping_address_2(),
-            'city'       => WC()->customer->get_shipping_city(),
-            'state'      => WC()->customer->get_shipping_state(),
-            'postcode'   => WC()->customer->get_shipping_postcode(),
-            'country'    => WC()->customer->get_shipping_country(),
-        ], 'shipping');
+        // Checkout form values, not the empty guest session.
+        $order->set_address( $addresses['billing'], 'billing' );
+        $order->set_address( $addresses['shipping'], 'shipping' );
 
         // Calculate totals and save the order
         $order->calculate_totals();
@@ -288,10 +372,18 @@ Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log',' 
             }
         }
         $order->save();
+        paymob_pixel_apply_order_attribution( $order );
         Paymob_Pixel_Checkout::update_paymob_intention_with_orderID($order->get_id(),WC()->session->get('cs'), WC()->session->get('pixel_identifier'));
-        // Keep intention amount on Paymob aligned with discounted Woo total (confirmation modal).
+        // Keep intention amount and billing aligned with the checkout form.
         if ( function_exists( 'Paymob_Pixel_Update_Intention' ) || class_exists( 'Paymob_Pixel_Update_Intention' ) ) {
-            Paymob_Pixel_Update_Intention::update_intention( $order->get_id(), $order );
+            $updated   = Paymob_Pixel_Update_Intention::update_intention( $order->get_id(), $order );
+            $update_ok = is_array( $updated ) && ( ! empty( $updated['success'] ) || ! empty( $updated['cs'] ) || ( isset( $updated['message'] ) && is_numeric( $updated['message'] ) ) );
+            if ( ! $update_ok ) {
+                $update_message = ( is_array( $updated ) && ! empty( $updated['message'] ) ) ? $updated['message'] : __( 'Could not update the payment details.', 'paymob-for-woocommerce' );
+                Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log', ' --------- create_order intention update failed ' . wp_json_encode( $updated ) );
+                wp_send_json_error( array( 'message' => $update_message ) );
+                return;
+            }
         }
         Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log',' --------- oid'.$order->get_id(). ' pxl idn '. WC()->session->get('pixel_identifier') );
         $session = WC()->session;

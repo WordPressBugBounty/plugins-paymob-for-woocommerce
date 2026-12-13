@@ -477,18 +477,16 @@ class Paymob_Affordability_Widget {
 			self::get_panel_layout_script_config()
 		);
 
-		// Pull the official Paymob Widget SDK directly from jsDelivr. It exposes a global
-		// `PaymobWidget` class once loaded; per its README it must be loaded as a module.
-		$sdk_url = apply_filters(
-			'paymob_aw_sdk_url',
-			'https://cdn.jsdelivr.net/npm/paymob-widget@latest/main.js'
-		);
+		// Bundled Paymob Widget SDK (paymob-widget 1.0.5, MIT). It exposes a global
+		// `PaymobWidget` class once loaded and must be loaded as a module.
+		$sdk_path = PAYMOB_PLUGIN_PATH . 'assets/js/vendor/paymob-widget/main.js';
+		$sdk_url  = plugins_url( PAYMOB_PLUGIN_NAME . '/assets/js/vendor/paymob-widget/main.js' );
 
 		wp_enqueue_script(
 			'paymob-widget-sdk',
 			$sdk_url,
 			array(),
-			null,
+			file_exists( $sdk_path ) ? PAYMOB_VERSION . '-' . filemtime( $sdk_path ) : PAYMOB_VERSION,
 			true
 		);
 

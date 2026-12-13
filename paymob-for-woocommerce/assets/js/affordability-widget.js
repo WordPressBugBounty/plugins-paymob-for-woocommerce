@@ -1,8 +1,8 @@
 /**
  * Paymob Affordability Widget — storefront bootstrap.
  *
- * Wraps the official Paymob Widget SDK (`paymob-widget-alpha`) loaded from the
- * jsDelivr CDN. For every `[data-paymob-aw-widget]` host on the page we:
+ * Wraps the bundled Paymob Widget SDK (`paymob-widget` 1.0.5). For every
+ * `[data-paymob-aw-widget]` host on the page we:
  *
  *   1. Pull the merchant configuration (publicKey, integrationId, amount in cents, currency, theme)
  *      out of `data-*` attributes and the localized `paymobAffordabilityWidget` config.

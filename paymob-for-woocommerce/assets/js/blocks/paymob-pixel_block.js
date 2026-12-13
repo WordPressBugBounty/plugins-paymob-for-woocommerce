@@ -203,42 +203,29 @@ if (typeof window.wc !== 'undefined' && typeof window.wp !== 'undefined' && type
     document.addEventListener('DOMContentLoaded', function () {
         const checkoutContainer = document.querySelector('.wc-block-checkout');
 
-        if (checkoutContainer && !window.paymobPixelBlocksPlaceOrderBound) {
-            // Capture runs before Woo Blocks creates its own order.
-            window.paymobPixelBlocksPlaceOrderBound = true;
-            document.addEventListener('click', function (event) {
-                const placeOrderButton = event.target && event.target.closest
-                    ? event.target.closest('.wc-block-components-checkout-place-order-button')
-                    : null;
-                if (!placeOrderButton || !checkoutContainer.contains(placeOrderButton)) {
-                    return;
-                }
+        if (checkoutContainer) {
+            const observer = new MutationObserver(async() => {
+                const placeOrderButton = document.querySelector('.wc-block-components-checkout-place-order-button');
 
-                const selectedGateway = document.querySelector(
-                    'input[name="radio-control-wc-payment-method-options"]:checked'
-                );
-                const selectedMethodId = selectedGateway ? selectedGateway.value : '';
+                if (placeOrderButton) {
+                    placeOrderButton.addEventListener('click', function (e) {
+                        const selectedGateway = document.querySelector(
+                            'input[name="radio-control-wc-payment-method-options"]:checked'
+                        );
+                        const selectedMethodId = selectedGateway ? selectedGateway.value : '';
 
-                // Only intercept Place Order for Paymob Pixel; other gateways (e.g. bank
-                // installments) must use the native WooCommerce Blocks checkout flow.
-                if (selectedMethodId !== 'paymob-pixel') {
-                    return;
-                }
+                        // Only intercept Place Order for Paymob Pixel; other gateways (e.g. bank
+                        // installments) must use the native WooCommerce Blocks checkout flow.
+                        if (selectedMethodId !== 'paymob-pixel') {
+                            return;
+                        }
 
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation();
+                        if (isCheckoutFormValid() !== true) {
+                            return;
+                        }
 
-                if (isCheckoutFormValid() !== true) {
-                    window.paymobPixelPlacingOrder = false;
-                    return;
-                }
-
-                if (window.paymobPixelPlacingOrder) {
-                    return;
-                }
-                window.paymobPixelPlacingOrder = true;
-                console.log('Paymob Pixel selected.');
+                        e.preventDefault();
+                        console.log('Paymob Pixel selected.');
 
                         // Dim Place Order while Pixel payment is processing.
                         window.paymobPaymentProcessing = true;
@@ -274,7 +261,11 @@ if (typeof window.wc !== 'undefined' && typeof window.wp !== 'undefined' && type
                         } else {
                             triggerPay();
                         }
-            }, true);
+                    });
+                    observer.disconnect();
+                }
+            });
+            observer.observe(checkoutContainer, { childList: true, subtree: true });
         }
         // hide place order in loading page unless bank installments are pre-selected
         setTimeout(function checkButton() {
@@ -477,83 +468,50 @@ function initializePaymobElement(key, cs) {
             hideLoadingIndicator();
             startPaymobOtpOverlayGuard();
 
-            if(paymentmethod== 'google-pay' || paymentmethod== 'apple-pay')
-            {
-                if (jQuery('.wc-block-checkout').length) {
-                    if(isCheckoutFormValid() === true){
-                        console.log('Block checkout - Create order manually for '+ paymentmethod);
-                        await handleOrderCreation();
-                        console.log('Order Created  successfully.');
-                        return true ;
-                    }else{
-                        window.paymobPixelPlacingOrder = false;
-                        displayWooCommerceError("Please fill the Required Information to complete your payment.");
-                        return false;
-                    }
-                } else {
-                    console.log('Classic Checkout - Create order manually for '+ paymentmethod);
-                    if (jQuery('#terms').length && jQuery('#terms').is('input[type="checkbox"]') && !jQuery('#terms').is(':checked')) {
-                        window.paymobPixelPlacingOrder = false;
-                        displayWooCommerceError("Please read and accept the terms and conditions to proceed with your order.");
-                        return false;
-                    }
-                    if (validateClassicFrom() === false) {
-                        await handleOrderCreation();
-                        return true;
-                    }
-                    window.paymobPixelPlacingOrder = false;
+            const isBlocksCheckout = jQuery('.wc-block-checkout').length > 0;
+            if (isBlocksCheckout) {
+                if (isCheckoutFormValid() !== true) {
+                    displayWooCommerceError("Please fill the Required Information to complete your payment.");
+                    return false;
+                }
+            } else {
+                if (jQuery('#terms').length && jQuery('#terms').is('input[type="checkbox"]') && !jQuery('#terms').is(':checked')) {
+                    displayWooCommerceError("Please read and accept the terms and conditions to proceed with your order.");
+                    return false;
+                }
+                if (validateClassicFrom() !== false) {
                     displayWooCommerceError("Please fill the Required Information to complete your payment");
                     return false;
                 }
             }
-            else
-            {
-                try {
-                    if (jQuery('.wc-block-checkout').length) {
-                        console.log('Block-based checkout detected for '+ paymentmethod);
-                        await new Promise(function (resolve) {
-                            jQuery.ajax({
-                                url: pxl_object.ajax_url,
-                                type: 'POST',
-                                dataType: 'json',
-                                data: {
-                                    action: 'paymob_sync_pixel_intention',
-                                    security: pxl_object.update_checkout_nonce,
-                                },
-                                complete: function () {
-                                    try {
-                                        window.dispatchEvent(new Event('updateIntentionData'));
-                                    } catch (e) {}
-                                    resolve();
-                                },
-                            });
-                        });
-                        await handleOrderCreation();
-                        return true;
-                    } else {
-                        console.log('Classic checkout detected for '+ paymentmethod);
-                        if (jQuery('#terms').length && jQuery('#terms').is('input[type="checkbox"]') && !jQuery('#terms').is(':checked')) {
-                            window.paymobPixelPlacingOrder = false;
-                            displayWooCommerceError("Please read and accept the terms and conditions to proceed with your order.");
-                            return false;
-                        }
-                        if (validateClassicFrom() !== false) {
-                            window.paymobPixelPlacingOrder = false;
-                            displayWooCommerceError("Please fill the Required Information to complete your payment");
-                            return false;
-                        }
-                        await handleOrderCreation();
-                        return true;
-                    }
-                   
-                } catch (error) {
-                    window.paymobPixelPlacingOrder = false;
-                    hideLoadingIndicator();
-                    console.log('An unexpected error occurred:', error);
-                    return false;
-                }
 
+            if (isBlocksCheckout && paymentmethod !== 'google-pay' && paymentmethod !== 'apple-pay') {
+                await new Promise(function (resolve) {
+                    jQuery.ajax({
+                        url: pxl_object.ajax_url,
+                        type: 'POST',
+                        dataType: 'json',
+                        data: {
+                            action: 'paymob_sync_pixel_intention',
+                            security: pxl_object.update_checkout_nonce,
+                        },
+                        complete: function () {
+                            try {
+                                window.dispatchEvent(new Event('updateIntentionData'));
+                            } catch (e) {}
+                            resolve();
+                        },
+                    });
+                });
             }
+
+            const created = await handleOrderCreation();
+            if (!created) {
+                displayWooCommerceError(window.paymobCreateOrderError || "Please check the billing email and required checkout fields, then try again.");
+                window.paymobCreateOrderError = '';
+                return false;
+            }
+            return true;
 
          
             hideLoadingIndicator();
@@ -1563,7 +1521,6 @@ function ajaxCall(billingData, totalAmount, forcereload = false, options = {}) {
  * Avoid force_new spam — that caused "Already being processed" + many Pixel reloads.
  */
 function resetPaymobPixelAfterPaymentFailure() {
-    window.paymobPixelPlacingOrder = false;
     if (window.paymobPixelFailureAlreadyReset) {
         return;
     }
@@ -1949,30 +1906,93 @@ function stopPaymobOtpOverlayGuard() {
 }
 
 /////////////////////////////////////////////////Ajax To Place Order/////
+function paymobFieldValue(id) {
+    const byId = document.getElementById(id);
+    if (byId && String(byId.value || '').trim()) {
+        return String(byId.value).trim();
+    }
+    const byName = document.querySelector('[name="' + id + '"]');
+    return byName && byName.value ? String(byName.value).trim() : '';
+}
+
+function paymobClassicAddress(prefix) {
+    return {
+        first_name: paymobFieldValue(prefix + '_first_name'),
+        last_name: paymobFieldValue(prefix + '_last_name'),
+        company: paymobFieldValue(prefix + '_company'),
+        address_1: paymobFieldValue(prefix + '_address_1'),
+        address_2: paymobFieldValue(prefix + '_address_2'),
+        city: paymobFieldValue(prefix + '_city'),
+        state: paymobFieldValue(prefix + '_state'),
+        postcode: paymobFieldValue(prefix + '_postcode'),
+        country: paymobFieldValue(prefix + '_country'),
+        email: prefix === 'billing' ? paymobFieldValue('billing_email') : '',
+        phone: prefix === 'billing' ? paymobFieldValue('billing_phone') : '',
+    };
+}
+
+function paymobCheckoutCustomerPayload() {
+    const payload = { billing: {}, shipping: {}, attribution: {} };
+
+    if (document.querySelector('.wc-block-checkout') && window.wp && wp.data) {
+        try {
+            const customer = wp.data.select('wc/store/cart').getCustomerData() || {};
+            payload.billing = Object.assign({}, customer.billingAddress || {});
+            payload.shipping = Object.assign({}, customer.shippingAddress || {});
+        } catch (err) {}
+    }
+
+    const classicBilling = paymobClassicAddress('billing');
+    const classicShipping = paymobClassicAddress('shipping');
+    Object.keys(classicBilling).forEach(function (key) {
+        if (classicBilling[key]) {
+            payload.billing[key] = classicBilling[key];
+        }
+    });
+    Object.keys(classicShipping).forEach(function (key) {
+        if (classicShipping[key]) {
+            payload.shipping[key] = classicShipping[key];
+        }
+    });
+
+    document.querySelectorAll('[name^="wc_order_attribution_"]').forEach(function (el) {
+        if (el.name) {
+            payload.attribution[el.name] = el.value || '';
+        }
+    });
+
+    return payload;
+}
+
 function handleOrderCreation() {
         if (window.paymobCreateOrderPromise) {
             console.log('create_order already in flight — reuse request');
             return window.paymobCreateOrderPromise;
         }
 
+        const customer = paymobCheckoutCustomerPayload();
         window.paymobCreateOrderPromise = new Promise(function (resolve) {
+            let created = false;
             jQuery.ajax({
                 url: pxl_object.ajax_url,
                 type: 'POST',
+                dataType: 'json',
                 data: {
                     action: 'create_order',
                     security: pxl_object.update_checkout_nonce,
+                    billing: customer.billing,
+                    shipping: customer.shipping,
+                    attribution: customer.attribution,
                 },
                 success: function (response) {
-                    if (response.success) {
-                        console.log('done');
-                    } else {
-                        console.log('failed');
+                    created = !!(response && response.success);
+                    if (!created && response && response.data && response.data.message) {
+                        window.paymobCreateOrderError = response.data.message;
                     }
                 },
                 complete: function () {
                     window.paymobCreateOrderPromise = null;
-                    resolve();
+                    resolve(created);
                 }
             });
         });

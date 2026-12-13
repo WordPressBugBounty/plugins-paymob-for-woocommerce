@@ -67,6 +67,10 @@ class Paymob_WooCommerce {
 	}
 
 	public function callback() {
+		if ( ! class_exists( 'Paymob_Gateway' ) ) {
+			status_header( 400 );
+			exit;
+		}
 		$this->gateway = new Paymob_Gateway();
 		if ( Paymob::filterVar( 'REQUEST_METHOD', 'SERVER' ) === 'POST' ) {
 			$this->callWebhookAction();
@@ -831,13 +835,96 @@ class Paymob_WooCommerce {
 		return $renewal_order->get_id();
 	}
 
+	/**
+	 * Signed return amount must belong to this order.
+	 * amount_cents is inside the HMAC, but merchant_order_id is not, so a signed
+	 * payment for one order must not be applied to another order's total.
+	 *
+	 * @param WC_Order $order Order resolved from the return URL.
+	 * @return bool
+	 */
+	private function paymob_return_amount_matches_order( $order ) {
+		$amount_cents = Paymob::filterVar( 'amount_cents' );
+		if ( ! $amount_cents || (float) $amount_cents <= 0 ) {
+			return false;
+		}
+
+		$cents_meta = function_exists( 'paymob_pixel_cents_meta' ) ? paymob_pixel_cents_meta() : array( 'cents' => 100, 'precision' => 2 );
+		$div        = max( 1, (int) $cents_meta['cents'] );
+		$signed     = (int) $amount_cents;
+		$stored     = (int) $order->get_meta( 'PaymobCentsAmount', true );
+		$order_cents = (int) round( ( (float) $order->get_total() ) * $div );
+
+		if ( $stored > 0 && $signed === $stored ) {
+			return true;
+		}
+		if ( $order_cents > 0 && abs( $signed - $order_cents ) <= 1 ) {
+			return true;
+		}
+		// Pixel BIN discount can charge less than the stored cart amount. Keep that
+		// window tight so a 1-cent signature cannot rewrite a full-price order.
+		if ( 'paymob-pixel' === $order->get_payment_method() && $stored > 0 && $signed <= $stored && $signed >= (int) floor( $stored * 0.5 ) ) {
+			return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Align the Woo total to a verified Paymob amount (4.50 must not round back to 5).
+	 *
+	 * @param WC_Order $order Order.
+	 */
+	private function paymob_sync_verified_paid_total( $order ) {
+		$amount_cents = Paymob::filterVar( 'amount_cents' );
+		if ( ! $amount_cents || (float) $amount_cents <= 0 ) {
+			return;
+		}
+
+		$cents_meta = function_exists( 'paymob_pixel_cents_meta' ) ? paymob_pixel_cents_meta() : array( 'cents' => 100, 'precision' => 2 );
+		$div        = max( 1, (int) $cents_meta['cents'] );
+		$prec       = (int) $cents_meta['precision'];
+		$amount     = function_exists( 'paymob_pixel_cents_to_major' )
+			? paymob_pixel_cents_to_major( (int) $amount_cents, $div )
+			: round( ( (int) $amount_cents ) / $div, $prec );
+
+		if ( function_exists( 'paymob_pixel_begin_precise_amounts' ) ) {
+			paymob_pixel_begin_precise_amounts( $prec );
+		}
+		$order->set_total( $amount );
+		$order->update_meta_data( '_paymob_paid_amount_cents', (int) $amount_cents );
+		$order->update_meta_data( '_paymob_pixel_total_synced', 1 );
+		$order->save();
+		if ( function_exists( 'paymob_pixel_end_precise_amounts' ) ) {
+			paymob_pixel_end_precise_amounts();
+		}
+	}
+
+	/**
+	 * Leave the return URL without writing the order.
+	 *
+	 * @param string $message Checkout error text.
+	 */
+	private function paymob_return_reject( $message ) {
+		$checkout_url = wc_get_checkout_url() . '?gatewayerror=' . $message;
+		if ( Paymob::filterVar( 'afterpayment' ) ) {
+			wp_send_json_success( array( 'url' => $checkout_url ) );
+		}
+		wp_safe_redirect( $checkout_url );
+		exit();
+	}
+
 	public function callReturnAction() {
-		
-		$orderId         = Paymob::getIntentionId( Paymob::filterVar( 'merchant_order_id' ) );
-		
 		$merchant_order_id = sanitize_text_field( (string) Paymob::filterVar( 'merchant_order_id' ) );
-		Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log',' --------- merchant order id '. $merchant_order_id );
-		if ( strpos( $orderId, 'pixel' ) !== false ) {
+		Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log', ' --------- merchant order id ' . $merchant_order_id );
+
+		$query = Paymob::sanitizeVar();
+		if ( ! is_array( $query ) || '' === (string) $this->hmac_hidden || empty( $query['hmac'] ) || ! Paymob::verifyHmac( $this->hmac_hidden, $query ) ) {
+			$this->paymob_return_reject( __( 'Sorry, you are accessing wrong data due to mismatch verification.', 'paymob-for-woocommerce' ) );
+		}
+
+		$orderId = Paymob::getIntentionId( $merchant_order_id );
+		if ( strpos( (string) $orderId, 'pixel' ) !== false ) {
 			global $wpdb;
 			$orderId = $wpdb->get_var(
 				$wpdb->prepare(
@@ -845,73 +932,24 @@ class Paymob_WooCommerce {
 					$merchant_order_id
 				)
 			);
-			
 		}
-		Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log', ' --------- order id'.$orderId );
+		Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log', ' --------- order id' . $orderId );
 		Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log', ' --------- request method ' . ( isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) : '' ) );
-		
-		Paymob::addLogs( Paymob::debug_flag(), Paymob::log_dir() . 'paymob-pixel.log', ' --------- errmsg ' . Paymob::filterVar( 'errmsg' ) );
-		$order           = wc_get_order( $orderId );
-		
-		if(!$order ){
-			wp_safe_redirect(wc_get_checkout_url().'?gatewayerror='. __( 'Sorry, no order found. Please try again.', 'paymob-for-woocommerce' ));
-			exit();
-		}
-		$amount_cents = Paymob::filterVar('amount_cents');
-		if ( $amount_cents && (float) $amount_cents > 0 ) {
-			$cents_meta = function_exists( 'paymob_pixel_cents_meta' ) ? paymob_pixel_cents_meta() : array( 'cents' => 100, 'precision' => 2 );
-			$div        = max( 1, (int) $cents_meta['cents'] );
-			$prec       = (int) $cents_meta['precision'];
-			$amount     = function_exists( 'paymob_pixel_cents_to_major' )
-				? paymob_pixel_cents_to_major( (int) $amount_cents, $div )
-				: round( ( (int) $amount_cents ) / $div, $prec );
 
-			// Always align Woo total to Paymob paid amount on success redirect (keeps 4.50 not 5).
-			if ( 'true' === Paymob::filterVar( 'success' ) || floatval( $order->get_total() ) == 0 ) {
-				if ( function_exists( 'paymob_pixel_begin_precise_amounts' ) ) {
-					paymob_pixel_begin_precise_amounts( $prec );
-				}
-				$order->set_total( $amount );
-				$order->update_meta_data( '_paymob_paid_amount_cents', (int) $amount_cents );
-				$order->update_meta_data( '_paymob_pixel_total_synced', 1 );
-				$order->save();
-				if ( function_exists( 'paymob_pixel_end_precise_amounts' ) ) {
-					paymob_pixel_end_precise_amounts();
-				}
-			}
+		$order = wc_get_order( $orderId );
+		if ( ! $order ) {
+			$this->paymob_return_reject( __( 'Sorry, no order found. Please try again.', 'paymob-for-woocommerce' ) );
 		}
 
-		if(Paymob::filterVar( 'errmsg' ) && Paymob::filterVar( 'errmsg' ) !=='undefined'){
-			$error = Paymob::filterVar( 'errmsg' );
-			$order->update_status( 'failed' );
-			$order->add_order_note( 'Paymob :' . $error );
-			$order->update_meta_data( 'PaymobMerchantOrderID',$merchant_order_id);
-			update_post_meta( $orderId, 'PaymobMerchantOrderID', $merchant_order_id );
-
-			$err = '?gatewayerror='.$error ;
-			$note2= __( 'Paymob : Merchant Order ID Is ', 'paymob-for-woocommerce' ) . $merchant_order_id; 
-			$order->add_order_note( $note2);
-			$order->save();
-			// Bug 1: reset Pixel discount + intention so retry starts from cart base (e.g. 30 not 27).
-			if ( function_exists( 'paymob_pixel_clear_discount_session' ) ) {
-				paymob_pixel_clear_discount_session( true );
-			}
-			wp_safe_redirect(wc_get_checkout_url().$err);
-			exit();
+		$payment_method = (string) $order->get_payment_method();
+		$payment_id     = (string) $order->get_meta( 'PaymobPaymentId', true );
+		$is_paymob      = ( 0 === strpos( $payment_method, 'paymob' ) ) || ( 0 === strpos( $payment_id, 'paymob' ) );
+		if ( ! $is_paymob || ! $this->paymob_return_amount_matches_order( $order ) ) {
+			$this->paymob_return_reject( __( 'Sorry, you are accessing wrong data due to mismatch verification.', 'paymob-for-woocommerce' ) );
 		}
+
 		$PaymobPaymentId = $order->get_meta( 'PaymobPaymentId', true );
 		$addlog          = Paymob::log_dir() . $PaymobPaymentId . '.log';
-
-		if ( ! Paymob::verifyHmac( $this->hmac_hidden, Paymob::sanitizeVar() ) ) {
-			$checkout_url = wc_get_checkout_url().'?gatewayerror='. __( 'Sorry, you are accessing wrong data due to mismatch verification.', 'paymob-for-woocommerce' );
-			if(Paymob::filterVar( 'afterpayment' )){
-				wp_send_json_success(array('url' => $checkout_url));
-			}
-			else{
-				wp_safe_redirect( $checkout_url );
-			}
-			exit();
-		}
 		$err = null;
 		Paymob::addLogs( $this->gateway->debug, $addlog, ' In Callback action, for order# ' . $orderId, wp_json_encode( Paymob::sanitizeVar() ) );
 
@@ -946,6 +984,7 @@ class Paymob_WooCommerce {
 			$note = __( 'Paymob : Transaction ', 'paymob-for-woocommerce' ) . Paymob::filterVar( 'data_message' );
 			$msg  = __( 'In callback action, for order #', 'paymob-for-woocommerce' ) . ' ' . $orderId . ' ' . $note;
 			Paymob::addLogs( $this->gateway->debug, $addlog, $msg );
+			$this->paymob_sync_verified_paid_total( $order );
 			$order->add_order_note( $note . $info );
 			$note2= __( 'Paymob : Merchant Order ID Is ', 'paymob-for-woocommerce' ) . $merchant_order_id; 
 			$order->add_order_note( $note2);
@@ -959,6 +998,15 @@ class Paymob_WooCommerce {
 				paymob_pixel_clear_session_after_payment();
 			}
 		} else {
+			$status = $order->get_status();
+			if ( 'pending' !== $status && 'failed' !== $status && 'on-hold' !== $status ) {
+				$received_url = $order->get_checkout_order_received_url();
+				if ( Paymob::filterVar( 'afterpayment' ) ) {
+					wp_send_json_success( array( 'url' => $received_url ) );
+				}
+				wp_safe_redirect( $received_url );
+				exit();
+			}
 			$redirect_url = wc_get_checkout_url();
 			$gatewayError = Paymob::filterVar( 'data_message' );
 			$error        = __( 'Payment is not completed due to ', 'paymob-for-woocommerce' ) . $gatewayError;
